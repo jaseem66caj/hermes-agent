@@ -153,12 +153,6 @@ _EMPTY_DIR_PROTECTED_TOP_LEVEL = frozenset({
     "patches", "projects", "skins", "themes", "contributors",
 })
 
-_EMPTY_DIR_SWEEP_PRUNE_DIRS = frozenset({
-    ".git", "node_modules", "venv", ".venv",
-    "site-packages", "__pycache__",
-})
-
-
 # Paths under $HERMES_HOME that must NEVER be deleted by quick(),
 # regardless of what the stored category says.  This is a defense-in-depth
 # guard against stale tracked.json entries from before #34840.
@@ -189,6 +183,61 @@ def _is_protected_cron_path(p: Path) -> bool:
             _PROTECTED_CRON_PATHS.add(str(base / ".tick.lock"))
     resolved = str(p.resolve())
     return resolved in _PROTECTED_CRON_PATHS
+
+
+def _is_within_protected_top_level(p: Path, hermes_home: Path) -> bool:
+    """True if *p* is, or is nested under, one of the protected top-level
+    directories (``logs``, ``cron``, ``patches``, etc.) — those trees must
+    never be touched by the empty-dir pruner, even if a file was manually
+    tracked and deleted from inside one.
+    """
+    try:
+        rel = p.resolve().relative_to(hermes_home)
+    except (ValueError, OSError):
+        return False
+    top = rel.parts[0] if rel.parts else None
+    return top in _EMPTY_DIR_PROTECTED_TOP_LEVEL
+
+
+def _prune_empty_ancestors(deleted_path: Path) -> int:
+    """After deleting a tracked file/dir at *deleted_path*, remove now-empty
+    ancestor directories — bounded strictly to the chain created by that one
+    deletion.
+
+    This replaces the old global HERMES_HOME sweep, which walked and deleted
+    *any* empty directory anywhere under HERMES_HOME (including unrelated
+    runtime placeholders like ``hooks/``, ``image_cache/``, ``sandboxes/``).
+    Pruning now only ever climbs from the exact path that was just deleted,
+    and stops at the first non-empty dir, HERMES_HOME itself, ``/tmp``
+    itself, or a protected/cron control-plane boundary.
+    """
+    hermes_home = get_hermes_home()
+    removed = 0
+    parent = deleted_path.parent
+
+    while True:
+        if parent == hermes_home:
+            break
+        if not is_safe_path(parent):
+            # Covers "/tmp" itself and anything outside the safe zone.
+            break
+        if _is_within_protected_top_level(parent, hermes_home):
+            break
+        if _is_protected_cron_path(parent):
+            break
+        try:
+            if not parent.exists() or not parent.is_dir():
+                break
+            if any(parent.iterdir()):
+                break
+            parent.rmdir()
+            removed += 1
+            _log(f"DELETED: {parent} (empty dir)")
+        except OSError:
+            break
+        parent = parent.parent
+
+    return removed
 
 
 def fmt_size(n: float) -> str:
@@ -310,6 +359,7 @@ def quick() -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
     deleted = 0
     freed = 0
+    empty_removed = 0
     new_tracked: List[Dict] = []
     errors: List[str] = []
 
@@ -375,55 +425,13 @@ def quick() -> Dict[str, Any]:
                 freed += item["size"]
                 deleted += 1
                 _log(f"DELETED: {p} ({cat}, {fmt_size(item['size'])})")
+                empty_removed += _prune_empty_ancestors(p)
             except OSError as e:
                 _log(f"ERROR deleting {p}: {e}")
                 errors.append(f"{p}: {e}")
                 new_tracked.append(item)
         else:
             new_tracked.append(item)
-
-    # Remove empty dirs under HERMES_HOME, but never recurse into known
-    # durable state trees.  Some installs place the Hermes checkout, venv,
-    # and desktop build under HERMES_HOME; a full rglob over that tree can
-    # stall the gateway event loop for minutes.
-    hermes_home = get_hermes_home()
-    empty_removed = 0
-    sweep_stack: List[Tuple[Path, bool]] = []
-    try:
-        for top in hermes_home.iterdir():
-            if (
-                top.is_dir()
-                and not top.is_symlink()
-                and top.name not in _EMPTY_DIR_PROTECTED_TOP_LEVEL
-                and top.name not in _EMPTY_DIR_SWEEP_PRUNE_DIRS
-            ):
-                sweep_stack.append((top, False))
-    except OSError:
-        sweep_stack = []
-
-    while sweep_stack:
-        dirpath, visited = sweep_stack.pop()
-        if visited:
-            try:
-                if not any(dirpath.iterdir()):
-                    dirpath.rmdir()
-                    empty_removed += 1
-                    _log(f"DELETED: {dirpath} (empty dir)")
-            except OSError:
-                pass
-            continue
-
-        sweep_stack.append((dirpath, True))
-        try:
-            for child in dirpath.iterdir():
-                if (
-                    child.is_dir()
-                    and not child.is_symlink()
-                    and child.name not in _EMPTY_DIR_SWEEP_PRUNE_DIRS
-                ):
-                    sweep_stack.append((child, False))
-        except OSError:
-            pass
 
     save_tracked(new_tracked)
     _log(

@@ -245,6 +245,103 @@ class TestTrackForgetQuick:
         assert p.exists()  # forget does NOT delete the file
 
 
+class TestEmptyDirScopeBoundary:
+    """Regression tests for the live E2E finding: quick() must never sweep
+    unrelated HERMES_HOME directories. It may only prune ancestors that
+    became empty as a direct result of deleting a tracked disposable
+    artifact."""
+
+    # Exact placeholder names quick() was observed deleting in live E2E.
+    _UNRELATED_RUNTIME_PLACEHOLDERS = (
+        "hooks", "image_cache", "sandboxes/singularity", "sandboxes",
+        "audio_cache", "pending_messages", "pairing",
+        "platforms/pairing", "platforms",
+    )
+
+    def test_unrelated_empty_runtime_dirs_survive_quick(self, _isolate_env):
+        dg = _load_lib()
+        for rel in self._UNRELATED_RUNTIME_PLACEHOLDERS:
+            (_isolate_env / rel).mkdir(parents=True, exist_ok=True)
+
+        # Give quick() something unrelated to actually delete, so the
+        # old global sweep phase would have run.
+        p = _isolate_env / "test_unrelated.py"
+        p.write_text("x")
+        dg.track(str(p), "test", silent=True)
+
+        summary = dg.quick()
+        assert summary["deleted"] == 1
+        assert not p.exists()
+
+        for rel in self._UNRELATED_RUNTIME_PLACEHOLDERS:
+            assert (_isolate_env / rel).is_dir(), (
+                f"{rel} must survive quick() — it is an unrelated "
+                "runtime placeholder, not a tracked artifact"
+            )
+
+    def test_empty_parent_of_deleted_tracked_file_is_pruned(self, _isolate_env):
+        dg = _load_lib()
+        nested = _isolate_env / "workspace" / "job42"
+        nested.mkdir(parents=True)
+        p = nested / "test_scratch.py"
+        p.write_text("x")
+        dg.track(str(p), "test", silent=True)
+
+        # Unrelated sibling tree must not be touched.
+        sibling = _isolate_env / "workspace" / "keepme"
+        sibling.mkdir()
+
+        summary = dg.quick()
+        assert summary["deleted"] == 1
+        assert not p.exists()
+        assert not nested.exists(), "now-empty parent should be pruned"
+        assert summary["empty_dirs"] == 1
+        assert (_isolate_env / "workspace").is_dir(), (
+            "workspace still has a sibling — must not be pruned"
+        )
+        assert sibling.is_dir()
+
+    def test_pruning_never_removes_hermes_home_itself(self, _isolate_env):
+        dg = _load_lib()
+        p = _isolate_env / "test_top.py"
+        p.write_text("x")
+        dg.track(str(p), "test", silent=True)
+
+        summary = dg.quick()
+        assert summary["deleted"] == 1
+        assert summary["empty_dirs"] == 0
+        assert _isolate_env.is_dir()
+
+    def test_pruning_stops_at_protected_top_level(self, _isolate_env):
+        """A manually tracked file inside a protected top-level tree (e.g.
+        patches/) may still be deleted by category rules, but its parent
+        directory must never be pruned — protected trees are out of bounds
+        for the empty-dir sweep entirely."""
+        dg = _load_lib()
+        from datetime import datetime, timezone, timedelta
+
+        nested = _isolate_env / "patches" / "scratch"
+        nested.mkdir(parents=True)
+        p = nested / "old.tmp"
+        p.write_text("x")
+
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
+        tracked_file.parent.mkdir(parents=True, exist_ok=True)
+        tracked_file.write_text(json.dumps([{
+            "path": str(p),
+            "category": "temp",
+            "timestamp": old_ts,
+            "size": 1,
+        }]))
+
+        summary = dg.quick()
+        assert summary["deleted"] == 1
+        assert not p.exists()
+        assert summary["empty_dirs"] == 0
+        assert nested.is_dir(), "protected top-level tree must not be pruned"
+
+
 class TestStatus:
     def test_empty_status(self, _isolate_env):
         dg = _load_lib()
